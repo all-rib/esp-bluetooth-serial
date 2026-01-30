@@ -1,0 +1,14 @@
+menu "USB_SERIAL_MOCKING:UART Configurations"
+    config UART_TX
+        int "The TX port number which will be used"
+        default 12
+        help
+            Put here the port number which will be used to transmit
+			UART data
+    config UART_RX
+        int "The RX port number which will be used"
+        default 13
+        help
+            Put here the port number which will be used to receive
+			UART data
+endmenu

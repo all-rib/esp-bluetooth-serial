@@ -1,0 +1,17 @@
+{
+  "idf.openOcdConfigs": [
+    "interface/ftdi/esp32_devkitj_v1.cfg",
+    "target/esp32.cfg"
+  ],
+  "idf.customExtraVars": {
+    "IDF_TARGET": "esp32"
+  },
+  "clangd.path": "/home/lab/usr/src/espressif/tools/esp-clang/esp-19.1.2_20250312/esp-clang/bin/clangd",
+  "clangd.arguments": [
+    "--background-index",
+    "--query-driver=**",
+    "--compile-commands-dir=/home/allan/git/personal/usb-serial-mocker/build"
+],
+"idf.port": "/dev/ttyACM0",
+"idf.flashType": "UART"
+}

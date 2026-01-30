@@ -1,0 +1,2 @@
+source /home/allan/git/personal/usb-serial-mocker/build/gdbinit/symbols
+source /home/allan/git/personal/usb-serial-mocker/build/gdbinit/connect
