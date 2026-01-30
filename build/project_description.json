@@ -1,7 +1,7 @@
 {
     "version":            "1.2",
     "project_name":       "usb_serial_mocker",
-    "project_version":    "1",
+    "project_version":    "1440850-dirty",
     "project_path":       "/home/allan/git/personal/usb-serial-mocker",
     "idf_path":           "/home/lab/usr/src/esp/v5.5.2/esp-idf",
     "build_dir":          "/home/allan/git/personal/usb-serial-mocker/build",

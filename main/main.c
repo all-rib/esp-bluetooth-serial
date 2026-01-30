@@ -119,7 +119,7 @@ void start_bluetooth(void) {
 
 void setup_uart(void) {
     uart_config_t uart_config = {
-        .baud_rate = 115200,
+        .baud_rate = 38400,
         .data_bits = UART_DATA_8_BITS,
         .parity    = UART_PARITY_DISABLE,
         .stop_bits = UART_STOP_BITS_1,
@@ -132,6 +132,7 @@ void setup_uart(void) {
 
 // -------------------------------------------------------------------------
 // Main Application
+// If you connect the antenna on RX0 and TX0, just turn the esp on, and as soon as the antenna receives anything, it will transmit through bluetooth
 // -------------------------------------------------------------------------
 
 void app_main(void) {
