@@ -1,6 +1,6 @@
-set(CMAKE_HOST_SYSTEM "Linux-6.18.6-arch1-1.1-g14")
+set(CMAKE_HOST_SYSTEM "Linux-6.18.7-arch1-1.2-g14")
 set(CMAKE_HOST_SYSTEM_NAME "Linux")
-set(CMAKE_HOST_SYSTEM_VERSION "6.18.6-arch1-1.1-g14")
+set(CMAKE_HOST_SYSTEM_VERSION "6.18.7-arch1-1.2-g14")
 set(CMAKE_HOST_SYSTEM_PROCESSOR "x86_64")
 
 include("/home/lab/usr/src/esp/v5.5.2/esp-idf/tools/cmake/toolchain-esp32.cmake")
