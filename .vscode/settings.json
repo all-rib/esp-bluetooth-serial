@@ -12,7 +12,7 @@
     "--query-driver=**",
     "--compile-commands-dir=/home/allan/git/personal/usb-serial-mocker/build"
 ],
-"idf.port": "/dev/ttyUSB0",
+"idf.port": "/dev/ttyACM0",
 "idf.flashType": "UART",
 "idf.currentSetup": "/home/lab/usr/src/esp/v5.5.2/esp-idf"
 }

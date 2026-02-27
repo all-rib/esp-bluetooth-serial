@@ -10,31 +10,78 @@
 #include "esp_bt_device.h"
 #include "esp_spp_api.h"
 #include "driver/uart.h"
+#include "driver/gpio.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
+#include "esp_vfs_dev.h"
+#include "esp_task_wdt.h"
 
 #define TAG "HERMES_LOCK"
 #define DEVICE_NAME "hermes_lock"
 
 // UART Configuration
+#define BLINK_GPIO GPIO_NUM_2
 #define UART_PORT UART_NUM_0
-#define BUF_SIZE 1024
+#define BUF_SIZE 256
+#define MAX_SEND_LEN 100
+#define SEND_RATE_LIMIT_HZ 5
+#define RX_BUF_SIZE 1024 // Larger buffer to handle split packets
+
+// #define ENABLE_NMEA_PROCESSING
+
+#ifdef ENABLE_NMEA_PROCESSING
+// NMEA Protocol Definitions
+#define NMEA_NONE 0
+#define NMEA_GGA (1 << 0)
+#define NMEA_RMC (1 << 1)
+#define NMEA_GLL (1 << 2)
+#define NMEA_VTG (1 << 3)
+#define NMEA_GSA (1 << 4)
+#define NMEA_GSV (1 << 5)
+
+#define NMEA_ESSENTIAL NMEA_RMC
+#define NMEA_POSITION_ONLY (NMEA_GGA | NMEA_RMC)
+#define NMEA_REDUNDANT (NMEA_GGA | NMEA_RMC | NMEA_GLL)
+#define NMEA_POSITION_AND_SPEED (NMEA_GGA | NMEA_RMC | NMEA_GLL | NMEA_VTG)
+#define NMEA_RECOMMENDED (NMEA_GGA | NMEA_RMC | NMEA_VTG | NMEA_GSA)
+#define NMEA_ALL 0xFF
+
+// Select the protocols to send
+#define ENABLED_NMEA_PROTOCOLS NMEA_RECOMMENDED 
+#endif
 
 // Bluetooth Globals
 static uint32_t current_spp_handle = 0;
 static bool is_spp_connected = false;
+#ifdef ENABLE_NMEA_PROCESSING
+static uint8_t bt_rx_buffer[RX_BUF_SIZE];
+static int bt_rx_len = 0;
+static int process_and_send_nmea_to_uart(const uint8_t *in_data, int in_len);
+#endif
 
 // -------------------------------------------------------------------------
 // Bluetooth Callbacks
 // -------------------------------------------------------------------------
 
+static void update_device_name_with_mac(void) {
+    const uint8_t *mac = esp_bt_dev_get_address();
+    if (mac) {
+        char name[32];
+        snprintf(name, sizeof(name), "HERMES_%02X%02X", mac[4], mac[5]);
+        esp_bt_dev_set_device_name(name);
+        ESP_LOGI(TAG, "Device name set to: %s", name);
+    } else {
+        esp_bt_dev_set_device_name(DEVICE_NAME);
+    }
+}
+
 static void esp_spp_cb(esp_spp_cb_event_t event, esp_spp_cb_param_t *param) {
     switch (event) {
     case ESP_SPP_INIT_EVT:
         ESP_LOGI(TAG, "ESP_SPP_INIT_EVT: Starting server");
-        esp_bt_dev_set_device_name(DEVICE_NAME);
+        update_device_name_with_mac();
         esp_bt_gap_set_scan_mode(ESP_BT_CONNECTABLE, ESP_BT_GENERAL_DISCOVERABLE);
-        esp_spp_start_srv(ESP_SPP_SEC_AUTHENTICATE, ESP_SPP_ROLE_SLAVE, 0, "hermes");
+        esp_spp_start_srv(ESP_SPP_SEC_NONE, ESP_SPP_ROLE_SLAVE, 0, "hermes");
         break;
 
     case ESP_SPP_SRV_OPEN_EVT:
@@ -47,6 +94,24 @@ static void esp_spp_cb(esp_spp_cb_event_t event, esp_spp_cb_param_t *param) {
         ESP_LOGI(TAG, "Connection Closed");
         is_spp_connected = false;
         current_spp_handle = 0;
+        break;
+
+    case ESP_SPP_DATA_IND_EVT:
+#ifdef ENABLE_NMEA_PROCESSING
+        if (bt_rx_len + param->data_ind.len <= RX_BUF_SIZE) {
+            memcpy(bt_rx_buffer + bt_rx_len, param->data_ind.data, param->data_ind.len);
+            bt_rx_len += param->data_ind.len;
+            
+            int consumed = process_and_send_nmea_to_uart(bt_rx_buffer, bt_rx_len);
+            
+            if (consumed < bt_rx_len) {
+                memmove(bt_rx_buffer, bt_rx_buffer + consumed, bt_rx_len - consumed);
+            }
+            bt_rx_len -= consumed;
+        }
+#else
+        uart_write_bytes(UART_PORT, (const char *)param->data_ind.data, param->data_ind.len);
+#endif
         break;
 
     default:
@@ -83,6 +148,156 @@ static void esp_bt_gap_cb(esp_bt_gap_cb_event_t event, esp_bt_gap_cb_param_t *pa
         break;
     }
 }
+
+// -------------------------------------------------------------------------
+// Helper Functions
+// -------------------------------------------------------------------------
+
+#ifdef ENABLE_NMEA_PROCESSING
+// Processes the input buffer and sends valid NMEA sentences directly via SPP.
+// Returns the number of bytes consumed from in_data.
+static int process_and_send_nmea(uint32_t handle, const uint8_t *in_data, int in_len) {
+    int consumed = 0;
+    int i = 0;
+
+    while (i < in_len) {
+        // 1. Find Start of Sentence
+        if (in_data[i] != '$') {
+            i++;
+            consumed = i; // Discard garbage immediately
+            continue;
+        }
+
+        // 2. Find End of Sentence (Newline)
+        int end = i + 1;
+        while (end < in_len && in_data[end] != '\n') {
+            end++;
+        }
+
+        // If no newline found, we have an incomplete packet at the end of the buffer.
+        // Stop processing and return 'consumed' so the rest is saved for next time.
+        if (end >= in_len) {
+            break;
+        }
+
+        // 3. Check Protocol (Optimized: Direct char compare is faster than strncmp)
+        if (i + 5 < end) { // Ensure enough length for type check
+            bool keep = false;
+            const char *t = (const char *)&in_data[i + 3]; // Type starts after "$GP"
+            
+            if (ENABLED_NMEA_PROTOCOLS == NMEA_ALL) keep = true;
+            else if (ENABLED_NMEA_PROTOCOLS != NMEA_NONE) {
+                switch (t[0]) {
+                    case 'G':
+                        switch (t[1]) {
+                            case 'G': if (t[2] == 'A') keep = (ENABLED_NMEA_PROTOCOLS & NMEA_GGA); break;
+                            case 'L': if (t[2] == 'L') keep = (ENABLED_NMEA_PROTOCOLS & NMEA_GLL); break;
+                            case 'S':
+                                if      (t[2] == 'A') keep = (ENABLED_NMEA_PROTOCOLS & NMEA_GSA);
+                                else if (t[2] == 'V') keep = (ENABLED_NMEA_PROTOCOLS & NMEA_GSV);
+                                break;
+                        }
+                        break;
+                    case 'R':
+                        if (t[1]=='M' && t[2]=='C') keep = (ENABLED_NMEA_PROTOCOLS & NMEA_RMC);
+                        break;
+                    case 'V':
+                        if (t[1]=='T' && t[2]=='G') keep = (ENABLED_NMEA_PROTOCOLS & NMEA_VTG);
+                        break;
+                }
+            }
+            
+            if (keep) {
+                // Zero-copy send: Point directly to the buffer
+                const uint8_t *send_ptr = in_data + i;
+                int total_len = end - i + 1;
+                int sent = 0;
+
+                while (sent < total_len) {
+                    int chunk = total_len - sent;
+                    if (chunk > MAX_SEND_LEN) chunk = MAX_SEND_LEN;
+
+                    esp_spp_write(handle, chunk, (uint8_t *)send_ptr + sent);
+                    sent += chunk;
+                    
+                    // Rate limit per chunk
+                    vTaskDelay(pdMS_TO_TICKS(1000 / SEND_RATE_LIMIT_HZ));
+                }
+            }
+        }
+        
+        // Advance past this sentence
+        i = end + 1;
+        consumed = i;
+    }
+    return consumed;
+}
+
+// Processes the input buffer and sends valid NMEA sentences directly via UART.
+// Returns the number of bytes consumed from in_data.
+static int process_and_send_nmea_to_uart(const uint8_t *in_data, int in_len) {
+    int consumed = 0;
+    int i = 0;
+
+    while (i < in_len) {
+        // 1. Find Start of Sentence
+        if (in_data[i] != '$') {
+            i++;
+            consumed = i; // Discard garbage immediately
+            continue;
+        }
+
+        // 2. Find End of Sentence (Newline)
+        int end = i + 1;
+        while (end < in_len && in_data[end] != '\n') {
+            end++;
+        }
+
+        // If no newline found, we have an incomplete packet at the end of the buffer.
+        // Stop processing and return 'consumed' so the rest is saved for next time.
+        if (end >= in_len) {
+            break;
+        }
+
+        // 3. Check Protocol (Optimized: Direct char compare is faster than strncmp)
+        if (i + 5 < end) { // Ensure enough length for type check
+            bool keep = false;
+            const char *t = (const char *)&in_data[i + 3]; // Type starts after "$GP"
+            
+            if (ENABLED_NMEA_PROTOCOLS == NMEA_ALL) keep = true;
+            else if (ENABLED_NMEA_PROTOCOLS != NMEA_NONE) {
+                switch (t[0]) {
+                    case 'G':
+                        switch (t[1]) {
+                            case 'G': if (t[2] == 'A') keep = (ENABLED_NMEA_PROTOCOLS & NMEA_GGA); break;
+                            case 'L': if (t[2] == 'L') keep = (ENABLED_NMEA_PROTOCOLS & NMEA_GLL); break;
+                            case 'S':
+                                if      (t[2] == 'A') keep = (ENABLED_NMEA_PROTOCOLS & NMEA_GSA);
+                                else if (t[2] == 'V') keep = (ENABLED_NMEA_PROTOCOLS & NMEA_GSV);
+                                break;
+                        }
+                        break;
+                    case 'R':
+                        if (t[1]=='M' && t[2]=='C') keep = (ENABLED_NMEA_PROTOCOLS & NMEA_RMC);
+                        break;
+                    case 'V':
+                        if (t[1]=='T' && t[2]=='G') keep = (ENABLED_NMEA_PROTOCOLS & NMEA_VTG);
+                        break;
+                }
+            }
+            
+            if (keep) {
+                uart_write_bytes(UART_PORT, (const char *)(in_data + i), end - i + 1);
+            }
+        }
+        
+        // Advance past this sentence
+        i = end + 1;
+        consumed = i;
+    }
+    return consumed;
+}
+#endif
 
 // -------------------------------------------------------------------------
 // Initialization Functions
@@ -128,6 +343,7 @@ void setup_uart(void) {
     };
     ESP_ERROR_CHECK(uart_driver_install(UART_PORT, BUF_SIZE * 2, 0, 0, NULL, 0));
     ESP_ERROR_CHECK(uart_param_config(UART_PORT, &uart_config));
+    esp_vfs_dev_uart_use_driver(UART_PORT);
 }
 
 // -------------------------------------------------------------------------
@@ -138,36 +354,95 @@ void setup_uart(void) {
 void app_main(void) {
     start_bluetooth();
     setup_uart();
+    
+    gpio_reset_pin(BLINK_GPIO);
+    gpio_set_direction(BLINK_GPIO, GPIO_MODE_OUTPUT);
 
     ESP_LOGI(TAG, "System Initialized. Waiting for Bluetooth connection...");
 
-    uint8_t *data = (uint8_t *) malloc(BUF_SIZE);
+#ifdef ENABLE_NMEA_PROCESSING
+    static uint8_t rx_buffer[RX_BUF_SIZE];
+    static int rx_len = 0;
+#else
+    uint8_t *data = (uint8_t *) malloc(RX_BUF_SIZE);
+#endif
 
     while (1) {
         if (!is_spp_connected) {
             // LOCKED STATE
+            // Blink LED
+            static int led_state = 0;
+            gpio_set_level(BLINK_GPIO, led_state);
+            led_state = !led_state;
+
             // Print status every 1 second
-            printf("waiting connection\n");
+            printf("Waiting connection\n");
             
             // Clear UART buffer (discard data)
-            size_t buffered_len;
-            uart_get_buffered_data_len(UART_PORT, &buffered_len);
-            if (buffered_len > 0) {
-                uart_read_bytes(UART_PORT, data, BUF_SIZE, 0);
-            }
+            uart_flush_input(UART_PORT);
+#ifdef ENABLE_NMEA_PROCESSING
+            rx_len = 0;
+#endif
             vTaskDelay(pdMS_TO_TICKS(1000));
         } 
         else {
+            gpio_set_level(BLINK_GPIO, 1);
             // CONNECTED STATE
-            // Read with short timeout (20ms) for responsiveness
-            int len = uart_read_bytes(UART_PORT, data, BUF_SIZE - 1, 20 / portTICK_PERIOD_MS);
+            
+#ifdef ENABLE_NMEA_PROCESSING
+            // 1. Read into the end of the existing buffer
+            int read_len = uart_read_bytes(UART_PORT, rx_buffer + rx_len, RX_BUF_SIZE - rx_len, 20 / portTICK_PERIOD_MS);
+            
+            if (read_len > 0) {
+                rx_len += read_len;
+                
+                // 2. Process and send directly (Zero Copy)
+                int consumed = process_and_send_nmea(current_spp_handle, rx_buffer, rx_len);
+
+                // 4. Shift remaining data (incomplete packet) to start of buffer
+                if (consumed < rx_len) {
+                    memmove(rx_buffer, rx_buffer + consumed, rx_len - consumed);
+                }
+                rx_len -= consumed;
+            }
+#else
+            // 1. Read new data (up to buffer size to catch full lines)
+            int len = uart_read_bytes(UART_PORT, data, RX_BUF_SIZE, 20 / portTICK_PERIOD_MS);
             
             if (len > 0) {
-                data[len] = '\0'; // Null-terminate
-                printf("sending: %s\n", (char *)data);
-                esp_spp_write(current_spp_handle, len, data);
+                // Find the last complete line (most recent)
+                int end = -1;
+                int start = -1;
+
+                // Search backwards for newline
+                for (int i = len - 1; i >= 0; i--) {
+                    if (data[i] == '\n') {
+                        end = i;
+                        break;
+                    }
+                }
+
+                if (end != -1) {
+                    for (int i = end; i >= 0; i--) {
+                        if (data[i] == '$') {
+                            start = i;
+                            break;
+                        }
+                    }
+                }
+
+                if (start != -1 && end != -1) {
+                    int line_len = end - start + 1;
+                    if (line_len > MAX_SEND_LEN) line_len = MAX_SEND_LEN;
+
+                    esp_spp_write(current_spp_handle, line_len, &data[start]);
+                    vTaskDelay(pdMS_TO_TICKS(1000 / SEND_RATE_LIMIT_HZ));
+                }
             }
+#endif
         }
     }
+#ifndef ENABLE_NMEA_PROCESSING
     free(data);
+#endif
 }
