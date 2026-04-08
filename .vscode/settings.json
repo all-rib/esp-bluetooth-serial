@@ -14,5 +14,6 @@
 ],
 "idf.port": "/dev/ttyACM0",
 "idf.flashType": "UART",
-"idf.currentSetup": "/home/lab/usr/src/esp/v5.5.2/esp-idf"
+"idf.currentSetup": "/home/lab/usr/src/esp/v5.5.2/esp-idf",
+"git.ignoreLimitWarning": true
 }

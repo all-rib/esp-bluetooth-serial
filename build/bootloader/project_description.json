@@ -19,7 +19,7 @@
     "phy_data_partition": "",
     "monitor_baud" :      "115200",
     "monitor_toolprefix": "xtensa-esp32-elf-",
-    "c_compiler":         "/home/lab/usr/src/espressif/tools/xtensa-esp-elf/esp-14.2.0_20251107/xtensa-esp-elf/bin/xtensa-esp32-elf-gcc",
+    "c_compiler":         "/home/allan/.espressif/tools/xtensa-esp-elf/esp-14.2.0_20251107/xtensa-esp-elf/bin/xtensa-esp32-elf-gcc",
     "config_environment" : {
         "COMPONENT_KCONFIGS" : "/home/lab/usr/src/esp/v5.5.2/esp-idf/components/efuse/Kconfig;/home/lab/usr/src/esp/v5.5.2/esp-idf/components/esp_common/Kconfig;/home/lab/usr/src/esp/v5.5.2/esp-idf/components/esp_hw_support/Kconfig;/home/lab/usr/src/esp/v5.5.2/esp-idf/components/esp_rom/Kconfig;/home/lab/usr/src/esp/v5.5.2/esp-idf/components/esp_security/Kconfig;/home/lab/usr/src/esp/v5.5.2/esp-idf/components/esp_system/Kconfig;/home/lab/usr/src/esp/v5.5.2/esp-idf/components/freertos/Kconfig;/home/lab/usr/src/esp/v5.5.2/esp-idf/components/hal/Kconfig;/home/lab/usr/src/esp/v5.5.2/esp-idf/components/log/Kconfig;/home/lab/usr/src/esp/v5.5.2/esp-idf/components/newlib/Kconfig;/home/lab/usr/src/esp/v5.5.2/esp-idf/components/soc/Kconfig;/home/lab/usr/src/esp/v5.5.2/esp-idf/components/spi_flash/Kconfig",
         "COMPONENT_KCONFIGS_PROJBUILD" : "/home/lab/usr/src/esp/v5.5.2/esp-idf/components/bootloader/Kconfig.projbuild;/home/lab/usr/src/esp/v5.5.2/esp-idf/components/esp_app_format/Kconfig.projbuild;/home/lab/usr/src/esp/v5.5.2/esp-idf/components/esp_rom/Kconfig.projbuild;/home/lab/usr/src/esp/v5.5.2/esp-idf/components/esptool_py/Kconfig.projbuild;/home/lab/usr/src/esp/v5.5.2/esp-idf/components/partition_table/Kconfig.projbuild"
