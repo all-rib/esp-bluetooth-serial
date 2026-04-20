@@ -20,11 +20,10 @@
 #include "nvs_flash.h"
 
 #define TAG "Antena SMX"
-#define DEVICE_NAME "Antena SMX"
+#define DEVICE_NAME TAG
 
 // UART configuration
 #define BLINK_GPIO GPIO_NUM_2
-#define BLINK_INTERVAL_MS 1000
 #define UART0_PORT UART_NUM_0
 #define UART0_TX_PIN GPIO_NUM_1
 #define UART0_RX_PIN GPIO_NUM_3
@@ -33,9 +32,10 @@
 #define UART2_PORT UART_NUM_2
 #define UART2_TX_PIN GPIO_NUM_17
 #define UART2_RX_PIN GPIO_NUM_16
-#define UART2_BAUD_RATE 38400
-#define UART_DRIVER_RX_BUFFER_SIZE 2048
-#define IO_CHUNK_SIZE 1024
+#define UART2_SCAN_START_BAUD_RATE 9600
+#define UART2_SCAN_DWELL_MS 350
+#define UART_BUFFER_SIZE 2048
+#define IO_CHUNK_SIZE UART_BUFFER_SIZE
 #define UART_PORT_NONE ((uart_port_t)-1)
 #define SPP_TX_QUEUE_SIZE 4096
 #define SPP_TX_CHUNK_SIZE 512
@@ -77,6 +77,7 @@ static volatile bool is_spp_connected = false;
 static volatile bool is_spp_congested = false;
 static volatile bool is_spp_write_pending = false;
 static volatile bool is_restart_pending = false;
+static volatile bool next_led_state_on = true;
 static volatile TickType_t restart_requested_at = 0;
 
 static const uint8_t CUSTOM_MAC_PREFIX[3] = {0x53, 0x4D, 0x58};
@@ -86,6 +87,14 @@ static size_t spp_tx_queue_len = 0;
 static int spp_tx_active_len = 0;
 static uint8_t spp_tx_queue[SPP_TX_QUEUE_SIZE];
 static uint8_t spp_tx_active_buffer[SPP_TX_CHUNK_SIZE];
+static const int uart2_baud_scan_rates[] = {
+    UART2_SCAN_START_BAUD_RATE,
+    9600,
+    19200,
+    57600,
+    115200,
+    4800,
+};
 
 #ifdef ENABLE_NMEA_PROCESSING
 typedef struct {
@@ -97,12 +106,16 @@ typedef struct {
     uint8_t prefix[NMEA_PREFIX_LEN];
 } nmea_stream_state_t;
 
-typedef enum {
-    PACKET_SINK_SPP = 0,
-    PACKET_SINK_UARTS = 1,
-} packet_sink_t;
+typedef struct {
+    bool baud_locked;
+    size_t baud_index;
+    TickType_t baud_started_at;
+    int baud_rate;
+} uart2_baud_scan_state_t;
 
 static nmea_stream_state_t uart2_to_spp_state;
+static nmea_stream_state_t uart2_baud_scan_probe_state;
+static uart2_baud_scan_state_t uart2_baud_scan_state;
 #endif
 
 // -------------------------------------------------------------------------
@@ -245,19 +258,20 @@ static inline void send_to_uart_peers(uart_port_t source_port, const uint8_t *da
     }
 }
 
-static inline void send_to_spp(uint32_t handle, const uint8_t *data, int len)
+static inline bool send_to_spp(uint32_t handle, const uint8_t *data, int len)
 {
     if (len <= 0 || handle == 0 || !is_spp_connected) {
-        return;
+        return false;
     }
 
     log_io_buffer("Bluetooth TX queued", data, len);
 
     if (!enqueue_spp_tx_bytes(data, len)) {
-        return;
+        return false;
     }
 
     kick_spp_tx();
+    return true;
 }
 
 static bool matches_spp_reset_command(const uint8_t *data, int len)
@@ -343,17 +357,87 @@ static inline bool nmea_packet_allowed(const uint8_t *prefix)
 #endif
 }
 
-static inline void send_packet_chunk(packet_sink_t sink,
-                                     uint32_t spp_handle,
-                                     const uint8_t *data,
-                                     int len)
+static int nmea_hex_digit_to_value(uint8_t digit)
 {
-    if (sink == PACKET_SINK_UARTS) {
-        send_to_uart_peers(UART_PORT_NONE, data, len);
+    if (digit >= '0' && digit <= '9') {
+        return digit - '0';
+    }
+
+    if (digit >= 'A' && digit <= 'F') {
+        return digit - 'A' + 10;
+    }
+
+    if (digit >= 'a' && digit <= 'f') {
+        return digit - 'a' + 10;
+    }
+
+    return -1;
+}
+
+static bool nmea_sentence_has_valid_checksum(const uint8_t *sentence, int sentence_len)
+{
+    int end = sentence_len;
+    const uint8_t *checksum_sep = NULL;
+    uint8_t checksum = 0;
+    int expected_hi;
+    int expected_lo;
+
+    while (end > 0 && (sentence[end - 1] == '\r' || sentence[end - 1] == '\n')) {
+        end--;
+    }
+
+    if (end < (NMEA_PREFIX_LEN + 3) || sentence[0] != '$') {
+        return false;
+    }
+
+    checksum_sep = memchr(sentence + 1, '*', (size_t)(end - 1));
+    if (checksum_sep == NULL || (end - (int)(checksum_sep - sentence)) != 3) {
+        return false;
+    }
+
+    expected_hi = nmea_hex_digit_to_value(checksum_sep[1]);
+    expected_lo = nmea_hex_digit_to_value(checksum_sep[2]);
+    if (expected_hi < 0 || expected_lo < 0) {
+        return false;
+    }
+
+    for (const uint8_t *cursor = sentence + 1; cursor < checksum_sep; cursor++) {
+        checksum ^= *cursor;
+    }
+
+    return checksum == (uint8_t)((expected_hi << 4) | expected_lo);
+}
+
+static void set_uart2_baud_scan_rate(size_t baud_index)
+{
+    const size_t baud_count = sizeof(uart2_baud_scan_rates) / sizeof(uart2_baud_scan_rates[0]);
+
+    uart2_baud_scan_state.baud_index = baud_index % baud_count;
+    uart2_baud_scan_state.baud_rate = uart2_baud_scan_rates[uart2_baud_scan_state.baud_index];
+    uart2_baud_scan_state.baud_started_at = xTaskGetTickCount();
+    nmea_stream_reset(&uart2_to_spp_state);
+    nmea_stream_reset(&uart2_baud_scan_probe_state);
+
+    ESP_ERROR_CHECK(uart_set_baudrate(UART2_PORT, (uint32_t)uart2_baud_scan_state.baud_rate));
+    ESP_ERROR_CHECK(uart_flush_input(UART2_PORT));
+}
+
+static void init_uart2_baud_scan(void)
+{
+    uart2_baud_scan_state.baud_locked = false;
+    set_uart2_baud_scan_rate(0);
+}
+
+static void service_uart2_baud_scan(void)
+{
+    if (uart2_baud_scan_state.baud_locked) {
         return;
     }
 
-    send_to_spp(spp_handle, data, len);
+    if ((xTaskGetTickCount() - uart2_baud_scan_state.baud_started_at) >=
+        pdMS_TO_TICKS(UART2_SCAN_DWELL_MS)) {
+        set_uart2_baud_scan_rate(uart2_baud_scan_state.baud_index + 1);
+    }
 }
 
 static inline bool nmea_append_sentence_data(nmea_stream_state_t *state,
@@ -385,11 +469,74 @@ static inline bool nmea_append_sentence_data(nmea_stream_state_t *state,
     return true;
 }
 
+static bool scan_nmea_stream_for_first_allowed_packet(nmea_stream_state_t *state,
+                                                      const uint8_t *data,
+                                                      int len)
+{
+    int index = 0;
+
+    while (index < len) {
+        if (!state->in_sentence) {
+            const uint8_t *start = memchr(data + index, '$', (size_t)(len - index));
+            if (start == NULL) {
+                return false;
+            }
+
+            index = (int)(start - data);
+            const int remaining = len - index;
+            const uint8_t *line_end = memchr(start, '\n', (size_t)remaining);
+
+            if (line_end != NULL) {
+                const int sentence_len = (int)(line_end - start) + 1;
+                if (sentence_len >= NMEA_PREFIX_LEN &&
+                    sentence_len <= NMEA_MAX_SENTENCE_LEN &&
+                    nmea_packet_allowed(start) &&
+                    nmea_sentence_has_valid_checksum(start, sentence_len)) {
+                    return true;
+                }
+                index += sentence_len;
+                continue;
+            }
+
+            state->in_sentence = true;
+            state->keep_sentence = false;
+            state->sentence_len = 0;
+            state->prefix_len = 0;
+
+            (void)nmea_append_sentence_data(state, start, len - index);
+            return false;
+        }
+
+        const uint8_t *body = data + index;
+        const int remaining = len - index;
+        const uint8_t *line_end = memchr(body, '\n', (size_t)remaining);
+
+        if (line_end == NULL) {
+            (void)nmea_append_sentence_data(state, body, remaining);
+            return false;
+        }
+
+        const int body_len = (int)(line_end - body) + 1;
+        const bool matched = nmea_append_sentence_data(state, body, body_len) &&
+                             state->prefix_len == NMEA_PREFIX_LEN &&
+                             state->keep_sentence &&
+                             nmea_sentence_has_valid_checksum(state->sentence, state->sentence_len);
+
+        index += body_len;
+        nmea_stream_reset(state);
+
+        if (matched) {
+            return true;
+        }
+    }
+
+    return false;
+}
+
 // Sentence-atomic parser: each '$...\\n' sentence is forwarded by one write call.
 static void process_nmea_stream(nmea_stream_state_t *state,
                                 const uint8_t *data,
                                 int len,
-                                packet_sink_t sink,
                                 uint32_t spp_handle)
 {
     int index = 0;
@@ -410,7 +557,11 @@ static void process_nmea_stream(nmea_stream_state_t *state,
                 if (sentence_len >= NMEA_PREFIX_LEN &&
                     sentence_len <= NMEA_MAX_SENTENCE_LEN &&
                     nmea_packet_allowed(start)) {
-                    send_packet_chunk(sink, spp_handle, start, sentence_len);
+                    if (send_to_spp(spp_handle, start, sentence_len) &&
+                        nmea_type_to_mask(start + NMEA_TYPE_OFFSET) == NMEA_RMC) {
+                        gpio_set_level(BLINK_GPIO, next_led_state_on ? 1 : 0);
+                        next_led_state_on = !next_led_state_on;
+                    }
                 }
                 index += sentence_len;
                 continue;
@@ -440,7 +591,11 @@ static void process_nmea_stream(nmea_stream_state_t *state,
         if (nmea_append_sentence_data(state, body, body_len) &&
             state->prefix_len == NMEA_PREFIX_LEN &&
             state->keep_sentence) {
-            send_packet_chunk(sink, spp_handle, state->sentence, state->sentence_len);
+            if (send_to_spp(spp_handle, state->sentence, state->sentence_len) &&
+                nmea_type_to_mask(state->prefix + NMEA_TYPE_OFFSET) == NMEA_RMC) {
+                gpio_set_level(BLINK_GPIO, next_led_state_on ? 1 : 0);
+                next_led_state_on = !next_led_state_on;
+            }
         }
 
         index += body_len;
@@ -527,6 +682,8 @@ static void esp_spp_cb(esp_spp_cb_event_t event, esp_spp_cb_param_t *param)
         current_spp_handle = param->srv_open.handle;
         is_spp_connected = true;
         is_spp_congested = false;
+        next_led_state_on = true;
+        gpio_set_level(BLINK_GPIO, 0);
         reset_spp_tx_state();
         break;
 
@@ -536,6 +693,8 @@ static void esp_spp_cb(esp_spp_cb_event_t event, esp_spp_cb_param_t *param)
         is_spp_congested = false;
         current_spp_handle = 0;
         is_restart_pending = false;
+        next_led_state_on = true;
+        gpio_set_level(BLINK_GPIO, 0);
         restart_requested_at = 0;
         reset_spp_tx_state();
 #ifdef ENABLE_NMEA_PROCESSING
@@ -644,7 +803,7 @@ static void setup_uart_port(uart_port_t port, int tx_pin, int rx_pin, int baud_r
         .source_clk = UART_SCLK_DEFAULT,
     };
 
-    ESP_ERROR_CHECK(uart_driver_install(port, UART_DRIVER_RX_BUFFER_SIZE, 0, 0, NULL, 0));
+    ESP_ERROR_CHECK(uart_driver_install(port, UART_BUFFER_SIZE, UART_BUFFER_SIZE, 0, NULL, 0));
     ESP_ERROR_CHECK(uart_param_config(port, &uart_config));
     ESP_ERROR_CHECK(uart_set_pin(port, tx_pin, rx_pin, UART_PIN_NO_CHANGE, UART_PIN_NO_CHANGE));
     ESP_ERROR_CHECK(uart_flush_input(port));
@@ -653,7 +812,10 @@ static void setup_uart_port(uart_port_t port, int tx_pin, int rx_pin, int baud_r
 static void setup_uarts(void)
 {
     setup_uart_port(UART0_PORT, UART0_TX_PIN, UART0_RX_PIN, UART0_BAUD_RATE);
-    setup_uart_port(UART2_PORT, UART2_TX_PIN, UART2_RX_PIN, UART2_BAUD_RATE);
+    setup_uart_port(UART2_PORT, UART2_TX_PIN, UART2_RX_PIN, UART2_SCAN_START_BAUD_RATE);
+#ifdef ENABLE_NMEA_PROCESSING
+    init_uart2_baud_scan();
+#endif
 }
 
 static int read_uart_bytes_now(uart_port_t port, uint8_t *buffer, size_t buffer_size)
@@ -693,6 +855,19 @@ static bool handle_uart2_rx(uint8_t *buffer, size_t buffer_size)
         return false;
     }
 
+#ifdef ENABLE_NMEA_PROCESSING
+    if (!uart2_baud_scan_state.baud_locked) {
+        if (!scan_nmea_stream_for_first_allowed_packet(&uart2_baud_scan_probe_state, buffer, read_len)) {
+            return true;
+        }
+
+        uart2_baud_scan_state.baud_locked = true;
+        nmea_stream_reset(&uart2_baud_scan_probe_state);
+        nmea_stream_reset(&uart2_to_spp_state);
+        return true;
+    }
+#endif
+
     log_io_buffer("UART2 RX", buffer, read_len);
     send_to_uart_peers(UART2_PORT, buffer, read_len);
 
@@ -700,7 +875,6 @@ static bool handle_uart2_rx(uint8_t *buffer, size_t buffer_size)
     process_nmea_stream(&uart2_to_spp_state,
                         buffer,
                         read_len,
-                        PACKET_SINK_SPP,
                         current_spp_handle);
 #else
     send_to_spp(current_spp_handle, buffer, read_len);
@@ -716,8 +890,7 @@ static bool handle_uart2_rx(uint8_t *buffer, size_t buffer_size)
 void app_main(void)
 {
     static uint8_t io_buffer[IO_CHUNK_SIZE];
-    TickType_t last_blink_toggle = 0;
-    int led_state = 0;
+
 
     silence_terminal_console();
     start_bluetooth();
@@ -725,11 +898,23 @@ void app_main(void)
 
     gpio_reset_pin(BLINK_GPIO);
     gpio_set_direction(BLINK_GPIO, GPIO_MODE_OUTPUT);
+    next_led_state_on = true;
+    gpio_set_level(BLINK_GPIO, 0);
 
+    // Blink the led at startup as debug
+    for(int i = 0; i < 5; i++)
+    {
+        gpio_set_level(BLINK_GPIO, 1);
+        vTaskDelay(pdMS_TO_TICKS(200));
+        gpio_set_level(BLINK_GPIO, 0);
+        vTaskDelay(pdMS_TO_TICKS(200));
+    }
+
+
+    
 #ifdef ENABLE_NMEA_PROCESSING
     nmea_stream_reset(&uart2_to_spp_state);
 #endif
-    last_blink_toggle = xTaskGetTickCount();
 
     while (1) {
         if (is_restart_pending) {
@@ -743,21 +928,14 @@ void app_main(void)
             continue;
         }
 
+#ifdef ENABLE_NMEA_PROCESSING
+        service_uart2_baud_scan();
+#endif
+
         const bool handled_uart0 = handle_uart0_rx(io_buffer, sizeof(io_buffer));
         const bool handled_uart2 = handle_uart2_rx(io_buffer, sizeof(io_buffer));
 
         kick_spp_tx();
-
-        if (is_spp_connected) {
-            gpio_set_level(BLINK_GPIO, 1);
-        } else {
-            const TickType_t now = xTaskGetTickCount();
-            if ((now - last_blink_toggle) >= pdMS_TO_TICKS(BLINK_INTERVAL_MS)) {
-                led_state = !led_state;
-                gpio_set_level(BLINK_GPIO, led_state);
-                last_blink_toggle = now;
-            }
-        }
 
         if (!handled_uart0 && !handled_uart2) {
             vTaskDelay(pdMS_TO_TICKS(1));
